@@ -11,11 +11,11 @@
 #   dist/README-Windows.txt
 #
 # Decisões (plano em plano-build-windows-exe.md, seção 8.1):
-#   - Alvo: x86_64-pc-windows-gnu (MinGW-w64). MSVC exigiria Windows +
-#     Visual Studio, fora do escopo de um .sh.
-#   - Toolchain: rustup (stable) + alvo x86_64-pc-windows-gnu.
-#   - Linker C: x86_64-w64-mingw32-gcc — exigido pelo SQLite embutido
-#     (rusqlite "bundled" compila o SQLite em C junto).
+#   - Alvo: x86_64-pc-windows-gnu (GCC MinGW-w64) ou x86_64-pc-windows-gnullvm
+#     (llvm-mingw). MSVC exigiria Windows + Visual Studio, fora do escopo de um .sh.
+#   - Toolchain: rustup (stable) + alvo Windows GNU/LLVM correspondente.
+#   - Linker C: x86_64-w64-mingw32-gcc / x86_64-w64-mingw32-clang — exigido pelo
+#     SQLite embutido (rusqlite "bundled" compila o SQLite em C junto).
 #   - Console mantido na fase 1 (não há windows_subsystem no código);
 #     esconder o console é fase 2 e exige mudança no código.
 #   - O .exe é portátil sozinho: o banco SQLite é criado no primeiro uso
@@ -26,13 +26,9 @@
 # Instalação sugerida:
 #   Debian/Ubuntu: sudo apt install mingw-w64 zip
 #   macOS:         brew install mingw-w64
-#   Arch:          sudo pacman -S mingw-w64-gcc
+#   CachyOS/Arch:  sudo pacman -S rustup mingw-w64-toolchain zip file
 #   Rust:          https://rustup.rs  (depois: rustup target add x86_64-pc-windows-gnu)
 #
-# NÃO testado de ponta a ponta nesta VM: não há rustc/cargo instalados
-# aqui, então o build completo só foi validado por leitura do script
-# (bash -n). Rodar numa máquina com Rust + MinGW para o aceite.
-
 set -euo pipefail
 
 TARGET="x86_64-pc-windows-gnu"
@@ -69,27 +65,50 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
+# Se llvm-mingw estiver instalado em /opt/llvm-mingw/bin (ex.: CachyOS/Arch),
+# garante que esteja no PATH mesmo em shells que não carregam /etc/profile.d/*.sh.
+if [ -d /opt/llvm-mingw/bin ] && ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+  export PATH="/opt/llvm-mingw/bin:$PATH"
+fi
+
 # 2. Pré-requisitos — falha cedo, com mensagem clara.
 missing=()
-for cmd in cargo rustup x86_64-w64-mingw32-gcc x86_64-w64-mingw32-objdump zip sha256sum file; do
+for cmd in cargo rustc rustup x86_64-w64-mingw32-gcc x86_64-w64-mingw32-ar x86_64-w64-mingw32-ranlib x86_64-w64-mingw32-objdump zip sha256sum file; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     missing+=("$cmd")
   fi
 done
 if [ "${#missing[@]}" -gt 0 ]; then
   echo "ERRO: pré-requisitos ausentes: ${missing[*]}" >&2
-  echo "Instale com:" >&2
-  echo "  Debian/Ubuntu: sudo apt install mingw-w64 zip" >&2
-  echo "  macOS:         brew install mingw-w64" >&2
-  echo "  Arch:          sudo pacman -S mingw-w64-gcc" >&2
-  echo "  Rust:          https://rustup.rs  (depois: rustup target add $TARGET)" >&2
+  if [ -f /etc/arch-release ] && command -v pacman >/dev/null 2>&1; then
+    echo "No CachyOS/Arch, instale com:" >&2
+    echo "  sudo pacman -S rustup mingw-w64-toolchain zip file" >&2
+    echo "  rustup default stable" >&2
+  elif [ -f /etc/debian_version ]; then
+    echo "No Debian/Ubuntu, instale com:" >&2
+    echo "  sudo apt install rustup mingw-w64 zip file" >&2
+  elif command -v brew >/dev/null 2>&1; then
+    echo "No macOS, instale com:" >&2
+    echo "  brew install rustup mingw-w64 zip" >&2
+  else
+    echo "Instale Rust via rustup e o toolchain MinGW-w64 correspondente ao seu sistema." >&2
+  fi
+  echo "Depois instale o alvo: rustup target add $TARGET" >&2
   exit 2
+fi
+
+# Detecta se o compilador MinGW é llvm-mingw (Clang) ou GCC e escolhe o target Rust compatível.
+IS_LLVM_MINGW=0
+if x86_64-w64-mingw32-gcc --version 2>/dev/null | grep -qi "clang"; then
+  IS_LLVM_MINGW=1
+  TARGET="x86_64-pc-windows-gnullvm"
 fi
 
 echo "== Toolchain =="
 rustc --version
 cargo --version
 x86_64-w64-mingw32-gcc --version | head -n 1
+echo "Alvo Rust: $TARGET"
 if ! rustup target list --installed | grep -qx "$TARGET"; then
   echo "Instalando alvo $TARGET ..."
   rustup target add "$TARGET"
@@ -124,9 +143,18 @@ if [ "$CLEAN" -eq 1 ]; then
   cargo clean --target "$TARGET"
 fi
 echo "== Build Windows ($TARGET) =="
-export CC_x86_64_pc_windows_gnu="x86_64-w64-mingw32-gcc"
-export AR_x86_64_pc_windows_gnu="x86_64-w64-mingw32-ar"
-export RANLIB_x86_64_pc_windows_gnu="x86_64-w64-mingw32-ranlib"
+if [ "$IS_LLVM_MINGW" -eq 1 ]; then
+  export CC_x86_64_pc_windows_gnullvm="x86_64-w64-mingw32-clang"
+  export AR_x86_64_pc_windows_gnullvm="x86_64-w64-mingw32-ar"
+  export RANLIB_x86_64_pc_windows_gnullvm="x86_64-w64-mingw32-ranlib"
+else
+  export CC_x86_64_pc_windows_gnu="x86_64-w64-mingw32-gcc"
+  export AR_x86_64_pc_windows_gnu="x86_64-w64-mingw32-ar"
+  export RANLIB_x86_64_pc_windows_gnu="x86_64-w64-mingw32-ranlib"
+fi
+# Vincula o runtime estaticamente no executável, evitando dependências de DLLs
+# do compilador/runtime que existem apenas na máquina usada para compilar.
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+crt-static"
 cargo build --release --locked --target "$TARGET"
 
 EXE_PATH="target/$TARGET/release/$EXE_NAME.exe"
@@ -138,14 +166,14 @@ if [ ! -s "$EXE_PATH" ]; then
 fi
 echo "== Verificação do artefato =="
 file "$EXE_PATH"
-if ! file "$EXE_PATH" | grep -q "PE32+.*x86-64.*Windows"; then
+if ! file "$EXE_PATH" | grep -qE "PE32\+.*(x86-64.*Windows|Windows.*x86-64)"; then
   echo "ERRO: $EXE_PATH não é um PE32+ x86-64 para Windows." >&2
   exit 1
 fi
 # Só DLLs de sistema podem ser importadas; DLLs do MinGW quebram a portabilidade.
 IMPORTS="$(x86_64-w64-mingw32-objdump -p "$EXE_PATH" | grep -i "DLL Name" || true)"
 echo "$IMPORTS"
-if echo "$IMPORTS" | grep -qiE "libgcc|libstdc\+\+|libwinpthread"; then
+if echo "$IMPORTS" | grep -qiE "libgcc|libstdc\+\+|libwinpthread|libc\+\+|libunwind"; then
   echo "ERRO: o .exe importa DLLs do MinGW — não é portátil sozinho." >&2
   exit 1
 fi
@@ -193,5 +221,9 @@ echo "== Pronto =="
 echo "Executável: $DIST_DIR/mecauto-windows-x86_64.exe ($(du -h "$DIST_DIR/mecauto-windows-x86_64.exe" | cut -f1))"
 echo "SHA-256:"
 cat "$DIST_DIR/SHA256SUMS"
-echo "Alvo: $TARGET | Rust: $(rustc --version) | GCC: $(x86_64-w64-mingw32-gcc --dumpversion)"
+CC_LABEL="GCC"
+if [ "$IS_LLVM_MINGW" -eq 1 ]; then
+  CC_LABEL="Clang"
+fi
+echo "Alvo: $TARGET | Rust: $(rustc --version) | $CC_LABEL: $(x86_64-w64-mingw32-gcc -dumpversion)"
 echo "Próximo passo: testar o .exe num Windows real."
